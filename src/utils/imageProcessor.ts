@@ -29,11 +29,9 @@ export function applyLightingToCanvas(
   const imageData = ctx.getImageData(0, 0, width, height);
   const data = imageData.data;
 
-  const evGain = Math.pow(2, ev * 0.65);
-  // Precompute 256-entry LUT per channel? Since highlights/shadows depend on luminance,
-  // we compute per-pixel luminance and apply a smooth curve.
-  const shadowStrength = shadows * 0.35;
-  const highlightStrength = highlights * 0.35;
+  const evGain = Math.pow(2, ev * 0.35);
+  const shadowStrength = shadows * 0.12;
+  const highlightStrength = highlights * 0.14;
 
   for (let i = 0; i < data.length; i += 4) {
     let r = (data[i] / 255) * evGain;
@@ -44,12 +42,12 @@ export function applyLightingToCanvas(
     const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     const clampedLum = Math.max(0, Math.min(1, lum));
 
-    // Smooth weights: shadows affect darks (1 - lum)^2, highlights affect brights (lum)^2
-    const shadowWeight = Math.pow(1 - clampedLum, 2);
+    // Gentle curve: protect deep blacks (lum * (1-lum)^2) so blacks don't turn grey
+    const shadowWeight = clampedLum * Math.pow(1 - clampedLum, 2) * 3.0;
     const highlightWeight = Math.pow(clampedLum, 2);
 
     const delta = shadowStrength * shadowWeight + highlightStrength * highlightWeight;
-    const scale = lum > 0.001 ? Math.max(0, lum + delta) / lum : 1 + delta;
+    const scale = lum > 0.005 ? Math.max(0, lum + delta) / lum : 1;
 
     r = Math.max(0, Math.min(1, r * scale));
     g = Math.max(0, Math.min(1, g * scale));

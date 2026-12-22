@@ -98,6 +98,7 @@ export default function App() {
   const [photos, setPhotos] = useState<LocalPhoto[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
   const [showGallery, setShowGallery] = useState(false);
+  const [selectedPhoto, setSelectedPhoto] = useState<LocalPhoto | null>(null);
   const syncingRef = useRef(false);
 
   // Persist lighting settings
@@ -255,21 +256,55 @@ export default function App() {
     setTimeout(() => setIsFlashing(false), 150);
 
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const track = streamRef.current?.getVideoTracks()[0];
+    let capturedFromImageCapture = false;
 
-    if (!hasHardwareZoom && zoom > 1) {
-      const cropW = video.videoWidth / zoom;
-      const cropH = video.videoHeight / zoom;
-      const sx = (video.videoWidth - cropW) / 2;
-      const sy = (video.videoHeight - cropH) / 2;
-      ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
-    } else {
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    // Try full-resolution ImageCapture API first (much sharper on mobile)
+    if (track && 'ImageCapture' in window) {
+      try {
+        const ImageCaptureCtor = (window as unknown as { ImageCapture: new (t: MediaStreamTrack) => { takePhoto: () => Promise<Blob> } }).ImageCapture;
+        const imageCapture = new ImageCaptureCtor(track);
+        const rawBlob = await imageCapture.takePhoto();
+        const bitmap = await createImageBitmap(rawBlob);
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          if (!hasHardwareZoom && zoom > 1) {
+            const cropW = bitmap.width / zoom;
+            const cropH = bitmap.height / zoom;
+            const sx = (bitmap.width - cropW) / 2;
+            const sy = (bitmap.height - cropH) / 2;
+            ctx.drawImage(bitmap, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
+          } else {
+            ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          }
+          applyLightingToCanvas(ctx, canvas.width, canvas.height, lighting);
+          capturedFromImageCapture = true;
+        }
+        bitmap.close();
+      } catch {
+        // Fallback to video frame below
+      }
     }
-    applyLightingToCanvas(ctx, canvas.width, canvas.height, lighting);
+
+    if (!capturedFromImageCapture) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      if (!hasHardwareZoom && zoom > 1) {
+        const cropW = video.videoWidth / zoom;
+        const cropH = video.videoHeight / zoom;
+        const sx = (video.videoWidth - cropW) / 2;
+        const sy = (video.videoHeight - cropH) / 2;
+        ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
+      } else {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      }
+      applyLightingToCanvas(ctx, canvas.width, canvas.height, lighting);
+    }
 
     const blob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.95)
@@ -674,7 +709,8 @@ export default function App() {
                 return (
                   <div
                     key={photo.id}
-                    className="relative rounded-xl overflow-hidden bg-zinc-900 border border-zinc-800 aspect-[3/4]"
+                    onClick={() => setSelectedPhoto(photo)}
+                    className="relative rounded-xl overflow-hidden bg-zinc-900 border border-zinc-800 aspect-[3/4] cursor-pointer"
                   >
                     {photo.thumbnailUrl && (
                       <img
@@ -705,7 +741,8 @@ export default function App() {
                       </span>
 
                       <button
-                        onClick={async () => {
+                        onClick={async (e) => {
+                          e.stopPropagation();
                           await deletePhoto(photo.id);
                           refreshPhotos();
                         }}
@@ -718,6 +755,42 @@ export default function App() {
                   </div>
                 );
               })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Full-Screen Photo Viewer */}
+      {selectedPhoto && (
+        <div className="fixed inset-0 z-50 bg-black flex flex-col">
+          <div className="flex items-center justify-between px-4 py-3 bg-black/80 border-b border-zinc-800">
+            <span className="text-xs text-zinc-300 truncate max-w-[60%]">
+              {selectedPhoto.fileName}
+            </span>
+            <div className="flex items-center gap-2">
+              <a
+                href={selectedPhoto.thumbnailUrl}
+                download={selectedPhoto.fileName}
+                className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                บันทึกลงเครื่อง
+              </a>
+              <button
+                onClick={() => setSelectedPhoto(null)}
+                className="p-2 rounded-lg bg-zinc-900 text-zinc-300"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
+          <div className="flex-1 flex items-center justify-center p-2 overflow-hidden">
+            {selectedPhoto.thumbnailUrl && (
+              <img
+                src={selectedPhoto.thumbnailUrl}
+                alt={selectedPhoto.fileName}
+                className="max-w-full max-h-full object-contain"
+              />
             )}
           </div>
         </div>
