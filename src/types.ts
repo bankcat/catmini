@@ -1,0 +1,35 @@
+export interface LightingSettings {
+  ev: number;         // -2.0 to +2.0, default +0.3
+  highlights: number; // -2.0 to +2.0, default -1.0
+  shadows: number;    // -2.0 to +2.0, default +1.0
+}
+
+export const DEFAULT_LIGHTING: LightingSettings = {
+  ev: 0.3,
+  highlights: -1.0,
+  shadows: 1.0,
+};
+
+export type PhotoStatus = 'pending' | 'uploading' | 'uploaded' | 'failed';
+
+export interface LocalPhoto {
+  id: string;
+  blob: Blob;
+  thumbnailUrl?: string; // transient object URL in memory
+  fileName: string;
+  createdAt: number;
+  uploadedAt?: number;
+  status: PhotoStatus;
+  driveFileId?: string;
+  error?: string;
+  lighting: LightingSettings;
+}
+
+export interface GoogleUser {
+  name: string;
+  email: string;
+  picture?: string;
+  accessToken: string;
+  expiresAt: number;
+  isDemo?: boolean;
+}

@@ -1,0 +1,10 @@
+{
+  "name": "CloudCam v1",
+  "short_name": "CloudCam",
+  "description": "กล้องถ่ายภาพคมชัด เก็บในเครื่องอัตโนมัติและซิงค์ขึ้น Google Drive เมื่อมีเน็ต",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "orientation": "portrait"
+}
