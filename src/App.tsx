@@ -13,6 +13,7 @@ import {
   RotateCcw,
   Image as ImageIcon,
   AlertCircle,
+  Download,
 } from 'lucide-react';
 import {
   DEFAULT_LIGHTING,
@@ -31,8 +32,13 @@ import {
 import { loginWithGoogle, uploadPhotoToDrive } from './utils/googleDrive';
 
 const USER_STORAGE_KEY = 'cloudcam_user_v1';
-const CLIENT_ID_STORAGE_KEY = 'cloudcam_google_client_id';
 const LIGHTING_STORAGE_KEY = 'cloudcam_lighting_v1';
+const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
 
 export default function App() {
   // Auth state (login Google on first use)
@@ -44,15 +50,28 @@ export default function App() {
       return null;
     }
   });
-  const [clientId, setClientId] = useState<string>(() => {
-    return (
-      localStorage.getItem(CLIENT_ID_STORAGE_KEY) ||
-      import.meta.env.VITE_GOOGLE_CLIENT_ID ||
-      ''
-    );
-  });
   const [authError, setAuthError] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+
+  // PWA Install Prompt
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  useEffect(() => {
+    const handler = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener('beforeinstallprompt', handler);
+    return () => window.removeEventListener('beforeinstallprompt', handler);
+  }, []);
+
+  const handleInstallApp = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice.outcome === 'accepted') {
+      setInstallPrompt(null);
+    }
+  };
 
   // Camera state
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -60,6 +79,8 @@ export default function App() {
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isFlashing, setIsFlashing] = useState(false);
+  const [zoom, setZoom] = useState<number>(1);
+  const [hasHardwareZoom, setHasHardwareZoom] = useState<boolean>(false);
 
   // Lighting settings (default: EV +0.3, Highlights -1, Shadows +1)
   const [lighting, setLighting] = useState<LightingSettings>(() => {
@@ -184,6 +205,10 @@ export default function App() {
         audio: false,
       });
       streamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+      const caps = track?.getCapabilities?.() as MediaTrackCapabilities & { zoom?: { min: number; max: number } };
+      setHasHardwareZoom(Boolean(caps?.zoom));
+      setZoom(1);
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
@@ -206,6 +231,21 @@ export default function App() {
     };
   }, [startCamera]);
 
+  const handleZoomChange = async (newZoom: number) => {
+    const clamped = Math.max(1, Math.min(4, newZoom));
+    setZoom(clamped);
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (track && hasHardwareZoom) {
+      try {
+        await track.applyConstraints({
+          advanced: [{ zoom: clamped } as MediaTrackConstraintSet],
+        });
+      } catch {
+        // Fallback to digital zoom if hardware constraint fails
+      }
+    }
+  };
+
   // Capture sharp photo + apply EV/Highlights/Shadows + save locally
   const handleCapture = async () => {
     const video = videoRef.current;
@@ -220,7 +260,15 @@ export default function App() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    if (!hasHardwareZoom && zoom > 1) {
+      const cropW = video.videoWidth / zoom;
+      const cropH = video.videoHeight / zoom;
+      const sx = (video.videoWidth - cropW) / 2;
+      const sy = (video.videoHeight - cropH) / 2;
+      ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
+    } else {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    }
     applyLightingToCanvas(ctx, canvas.width, canvas.height, lighting);
 
     const blob = await new Promise<Blob | null>((resolve) =>
@@ -249,17 +297,16 @@ export default function App() {
     }
   };
 
-  // Google Login handlers
+  // Google Login handler
   const handleGoogleLogin = async () => {
-    if (!clientId.trim()) {
-      setAuthError('กรุณาใส่ Google OAuth Client ID หรือกด "ใช้งานแบบ Demo"');
+    if (!GOOGLE_CLIENT_ID) {
+      setAuthError('ยังไม่ได้ตั้งค่า VITE_GOOGLE_CLIENT_ID ในระบบ (Vercel Environment Variables)');
       return;
     }
     setAuthError(null);
     setIsLoggingIn(true);
     try {
-      localStorage.setItem(CLIENT_ID_STORAGE_KEY, clientId.trim());
-      const loggedInUser = await loginWithGoogle(clientId.trim());
+      const loggedInUser = await loginWithGoogle(GOOGLE_CLIENT_ID);
       localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(loggedInUser));
       setUser(loggedInUser);
     } catch (err) {
@@ -267,18 +314,6 @@ export default function App() {
     } finally {
       setIsLoggingIn(false);
     }
-  };
-
-  const handleDemoLogin = () => {
-    const demoUser: GoogleUser = {
-      name: 'Demo User',
-      email: 'demo@cloudcam.local',
-      accessToken: 'demo',
-      expiresAt: Date.now() + 365 * 24 * 60 * 60 * 1000,
-      isDemo: true,
-    };
-    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(demoUser));
-    setUser(demoUser);
   };
 
   const handleLogout = () => {
@@ -306,19 +341,6 @@ export default function App() {
             </p>
           </div>
 
-          <div className="space-y-3">
-            <label className="block text-xs font-medium text-zinc-400">
-              Google OAuth Client ID (สำหรับซิงค์ Google Drive จริง)
-            </label>
-            <input
-              type="text"
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
-              placeholder="xxxx.apps.googleusercontent.com"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-600 focus:outline-none focus:border-blue-500"
-            />
-          </div>
-
           {authError && (
             <div className="flex items-start gap-2 p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-300">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -330,17 +352,20 @@ export default function App() {
             <button
               onClick={handleGoogleLogin}
               disabled={isLoggingIn}
-              className="w-full py-3 px-4 rounded-xl bg-white text-black font-semibold text-sm flex items-center justify-center gap-2 hover:bg-zinc-200 active:scale-[0.98] transition disabled:opacity-50"
+              className="w-full py-3.5 px-4 rounded-xl bg-white text-black font-semibold text-sm flex items-center justify-center gap-2 hover:bg-zinc-200 active:scale-[0.98] transition disabled:opacity-50"
             >
               {isLoggingIn ? 'กำลังเข้าสู่ระบบ...' : 'เข้าสู่ระบบด้วย Google'}
             </button>
 
-            <button
-              onClick={handleDemoLogin}
-              className="w-full py-2.5 px-4 rounded-xl bg-zinc-800 text-zinc-300 font-medium text-xs hover:bg-zinc-700 active:scale-[0.98] transition"
-            >
-              ใช้งานแบบ Demo (ทดสอบกล้องและระบบออฟไลน์ทันที)
-            </button>
+            {installPrompt && (
+              <button
+                onClick={handleInstallApp}
+                className="w-full py-2.5 px-4 rounded-xl bg-blue-600/20 border border-blue-500/40 text-blue-300 font-medium text-xs flex items-center justify-center gap-2 hover:bg-blue-600/30 active:scale-[0.98] transition"
+              >
+                <Download className="w-4 h-4" />
+                ติดตั้งแอพลงเครื่อง
+              </button>
+            )}
           </div>
 
           <div className="text-[11px] text-zinc-500 text-center space-y-1 pt-2 border-t border-zinc-800">
@@ -360,10 +385,13 @@ export default function App() {
         ref={videoRef}
         playsInline
         muted
-        style={{ filter: getPreviewFilter(lighting) }}
-        className={`absolute inset-0 w-full h-full object-cover ${
-          facingMode === 'user' ? 'scale-x-[-1]' : ''
-        }`}
+        style={{
+          filter: getPreviewFilter(lighting),
+          transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}${
+            !hasHardwareZoom && zoom > 1 ? `scale(${zoom})` : ''
+          }`.trim(),
+        }}
+        className="absolute inset-0 w-full h-full object-cover transition-transform duration-150"
       />
 
       {/* Shutter Flash Effect */}
@@ -411,6 +439,17 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2">
+          {installPrompt && (
+            <button
+              onClick={handleInstallApp}
+              className="px-2.5 py-1.5 rounded-full bg-blue-600/80 border border-blue-400/50 text-white text-xs font-medium flex items-center gap-1 backdrop-blur-md"
+              title="ติดตั้งแอพลงเครื่อง"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>ติดตั้ง</span>
+            </button>
+          )}
+
           <button
             onClick={() => setShowLightingPanel((v) => !v)}
             className={`p-2 rounded-full backdrop-blur-md border transition ${
@@ -515,6 +554,34 @@ export default function App() {
 
       {/* Spacer */}
       <div className="flex-1" />
+
+      {/* Zoom Controls */}
+      <div className="relative z-10 flex flex-col items-center gap-2 pb-2">
+        <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/50 backdrop-blur-md border border-white/10">
+          {[1, 2, 3, 4].map((preset) => (
+            <button
+              key={preset}
+              onClick={() => handleZoomChange(preset)}
+              className={`px-2 py-0.5 rounded-full text-xs font-medium transition ${
+                Math.abs(zoom - preset) < 0.15
+                  ? 'bg-amber-400 text-black'
+                  : 'text-zinc-300 hover:text-white'
+              }`}
+            >
+              {preset}x
+            </button>
+          ))}
+        </div>
+        <input
+          type="range"
+          min="1"
+          max="4"
+          step="0.1"
+          value={zoom}
+          onChange={(e) => handleZoomChange(parseFloat(e.target.value))}
+          className="w-44 accent-amber-400 opacity-80"
+        />
+      </div>
 
       {/* Bottom Camera Controls */}
       <div className="relative z-10 flex items-center justify-around px-6 pb-8 pt-6 bg-gradient-to-t from-black/80 via-black/40 to-transparent">

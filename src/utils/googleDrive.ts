@@ -57,7 +57,7 @@ export function loginWithGoogle(clientId: string): Promise<GoogleUser> {
       },
     });
 
-    client.requestAccessToken({ prompt: 'consent' });
+    client.requestAccessToken({ prompt: 'select_account' });
   });
 }
 
