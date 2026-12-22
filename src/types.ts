@@ -11,6 +11,8 @@ export const DEFAULT_LIGHTING: LightingSettings = {
 };
 
 export type PhotoStatus = 'pending' | 'uploading' | 'uploaded' | 'failed';
+export type VideoQuality = '1080p' | '4k';
+export type MediaType = 'photo' | 'video';
 
 export interface LocalPhoto {
   id: string;
@@ -20,6 +22,7 @@ export interface LocalPhoto {
   createdAt: number;
   uploadedAt?: number;
   status: PhotoStatus;
+  mediaType?: MediaType;
   driveFileId?: string;
   error?: string;
   lighting: LightingSettings;

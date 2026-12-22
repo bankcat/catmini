@@ -14,12 +14,14 @@ import {
   Image as ImageIcon,
   AlertCircle,
   Download,
+  Video,
 } from 'lucide-react';
 import {
   DEFAULT_LIGHTING,
   type GoogleUser,
   type LightingSettings,
   type LocalPhoto,
+  type VideoQuality,
 } from './types';
 import { applyLightingToCanvas, getPreviewFilter } from './utils/imageProcessor';
 import {
@@ -81,6 +83,15 @@ export default function App() {
   const [isFlashing, setIsFlashing] = useState(false);
   const [zoom, setZoom] = useState<number>(1);
   const [hasHardwareZoom, setHasHardwareZoom] = useState<boolean>(false);
+  const [captureMode, setCaptureMode] = useState<'photo' | 'video'>('photo');
+  const [videoQuality, setVideoQuality] = useState<VideoQuality>(() => {
+    return (localStorage.getItem('cloudcam_quality_v1') as VideoQuality) || '1080p';
+  });
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const syncDebounceRef = useRef<number | null>(null);
 
   // Lighting settings (default: EV +0.3, Highlights -1, Shadows +1)
   const [lighting, setLighting] = useState<LightingSettings>(() => {
@@ -101,10 +112,23 @@ export default function App() {
   const [selectedPhoto, setSelectedPhoto] = useState<LocalPhoto | null>(null);
   const syncingRef = useRef(false);
 
-  // Persist lighting settings
+  // Persist lighting & quality settings
   useEffect(() => {
     localStorage.setItem(LIGHTING_STORAGE_KEY, JSON.stringify(lighting));
   }, [lighting]);
+
+  useEffect(() => {
+    localStorage.setItem('cloudcam_quality_v1', videoQuality);
+  }, [videoQuality]);
+
+  useEffect(() => {
+    if (!isRecording) {
+      setRecordingSeconds(0);
+      return;
+    }
+    const timer = setInterval(() => setRecordingSeconds((s) => s + 1), 1000);
+    return () => clearInterval(timer);
+  }, [isRecording]);
 
   // Load local photos & run 3-day cleanup on startup
   const refreshPhotos = useCallback(async () => {
@@ -197,13 +221,16 @@ export default function App() {
     }
 
     try {
+      const targetWidth = videoQuality === '4k' ? 3840 : 1920;
+      const targetHeight = videoQuality === '4k' ? 2160 : 1080;
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode,
-          width: { ideal: 3840 },
-          height: { ideal: 2160 },
+          width: { ideal: targetWidth },
+          height: { ideal: targetHeight },
+          frameRate: { ideal: 30, max: 30 },
         },
-        audio: false,
+        audio: captureMode === 'video',
       });
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
@@ -221,7 +248,7 @@ export default function App() {
           : 'ไม่สามารถเปิดกล้องได้ กรุณาอนุญาตการใช้งานกล้อง'
       );
     }
-  }, [user, facingMode]);
+  }, [user, facingMode, videoQuality, captureMode]);
 
   useEffect(() => {
     startCamera();
@@ -247,89 +274,123 @@ export default function App() {
     }
   };
 
-  // Capture sharp photo + apply EV/Highlights/Shadows + save locally
-  const handleCapture = async () => {
+  const scheduleDebouncedSync = useCallback(() => {
+    if (!navigator.onLine) return;
+    if (syncDebounceRef.current) {
+      window.clearTimeout(syncDebounceRef.current);
+    }
+    syncDebounceRef.current = window.setTimeout(() => {
+      syncPendingPhotos();
+    }, 2500);
+  }, [syncPendingPhotos]);
+
+  // Zero-lag burst photo capture
+  const handleCapture = () => {
     const video = videoRef.current;
     if (!video || video.videoWidth === 0) return;
 
     setIsFlashing(true);
-    setTimeout(() => setIsFlashing(false), 150);
+    setTimeout(() => setIsFlashing(false), 120);
 
     const canvas = document.createElement('canvas');
-    const track = streamRef.current?.getVideoTracks()[0];
-    let capturedFromImageCapture = false;
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-    // Try full-resolution ImageCapture API first (much sharper on mobile)
-    if (track && 'ImageCapture' in window) {
-      try {
-        const ImageCaptureCtor = (window as unknown as { ImageCapture: new (t: MediaStreamTrack) => { takePhoto: () => Promise<Blob> } }).ImageCapture;
-        const imageCapture = new ImageCaptureCtor(track);
-        const rawBlob = await imageCapture.takePhoto();
-        const bitmap = await createImageBitmap(rawBlob);
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          if (!hasHardwareZoom && zoom > 1) {
-            const cropW = bitmap.width / zoom;
-            const cropH = bitmap.height / zoom;
-            const sx = (bitmap.width - cropW) / 2;
-            const sy = (bitmap.height - cropH) / 2;
-            ctx.drawImage(bitmap, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
-          } else {
-            ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-          }
-          applyLightingToCanvas(ctx, canvas.width, canvas.height, lighting);
-          capturedFromImageCapture = true;
-        }
-        bitmap.close();
-      } catch {
-        // Fallback to video frame below
-      }
+    if (!hasHardwareZoom && zoom > 1) {
+      const cropW = video.videoWidth / zoom;
+      const cropH = video.videoHeight / zoom;
+      const sx = (video.videoWidth - cropW) / 2;
+      const sy = (video.videoHeight - cropH) / 2;
+      ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
+    } else {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     }
 
-    if (!capturedFromImageCapture) {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-
-      if (!hasHardwareZoom && zoom > 1) {
-        const cropW = video.videoWidth / zoom;
-        const cropH = video.videoHeight / zoom;
-        const sx = (video.videoWidth - cropW) / 2;
-        const sy = (video.videoHeight - cropH) / 2;
-        ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
-      } else {
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      }
-      applyLightingToCanvas(ctx, canvas.width, canvas.height, lighting);
-    }
-
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.95)
-    );
-    if (!blob) return;
-
+    const lightingSnapshot = { ...lighting };
     const now = Date.now();
     const id = `photo_${now}_${Math.random().toString(36).slice(2, 7)}`;
     const fileName = `CloudCam_${new Date(now).toISOString().replace(/[:.]/g, '-')}.jpg`;
 
-    const newPhoto: LocalPhoto = {
-      id,
-      blob,
-      fileName,
-      createdAt: now,
-      status: 'pending',
-      lighting: { ...lighting },
+    // Process tone-mapping & save in background so burst shooting never freezes
+    queueMicrotask(async () => {
+      applyLightingToCanvas(ctx, canvas.width, canvas.height, lightingSnapshot);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
+      );
+      if (!blob) return;
+
+      const newPhoto: LocalPhoto = {
+        id,
+        blob,
+        thumbnailUrl: URL.createObjectURL(blob),
+        fileName,
+        createdAt: now,
+        status: 'pending',
+        mediaType: 'photo',
+        lighting: lightingSnapshot,
+      };
+
+      await savePhoto(newPhoto);
+      setPhotos((prev) => [newPhoto, ...prev]);
+      scheduleDebouncedSync();
+    });
+  };
+
+  // Video recording start / stop
+  const handleToggleRecording = () => {
+    if (isRecording) {
+      mediaRecorderRef.current?.stop();
+      setIsRecording(false);
+      return;
+    }
+
+    const stream = streamRef.current;
+    if (!stream) return;
+
+    recordedChunksRef.current = [];
+    const mimeType = MediaRecorder.isTypeSupported('video/mp4')
+      ? 'video/mp4'
+      : MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+      ? 'video/webm;codecs=vp9'
+      : 'video/webm';
+
+    const recorder = new MediaRecorder(stream, {
+      mimeType,
+      videoBitsPerSecond: videoQuality === '4k' ? 20_000_000 : 8_000_000,
+    });
+
+    recorder.ondataavailable = (e) => {
+      if (e.data.size > 0) recordedChunksRef.current.push(e.data);
     };
 
-    await savePhoto(newPhoto);
-    await refreshPhotos();
+    recorder.onstop = async () => {
+      const blob = new Blob(recordedChunksRef.current, { type: mimeType });
+      const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
+      const now = Date.now();
+      const id = `video_${now}_${Math.random().toString(36).slice(2, 7)}`;
+      const fileName = `CloudCam_${new Date(now).toISOString().replace(/[:.]/g, '-')}.${ext}`;
 
-    if (navigator.onLine) {
-      syncPendingPhotos();
-    }
+      const newVideo: LocalPhoto = {
+        id,
+        blob,
+        thumbnailUrl: URL.createObjectURL(blob),
+        fileName,
+        createdAt: now,
+        status: 'pending',
+        mediaType: 'video',
+        lighting: { ...lighting },
+      };
+
+      await savePhoto(newVideo);
+      setPhotos((prev) => [newVideo, ...prev]);
+      scheduleDebouncedSync();
+    };
+
+    mediaRecorderRef.current = recorder;
+    recorder.start(1000);
+    setIsRecording(true);
   };
 
   // Google Login handler
@@ -522,6 +583,27 @@ export default function App() {
           </div>
 
           <div className="space-y-2.5 text-xs">
+            <div className="pb-2 border-b border-white/10">
+              <div className="flex justify-between items-center text-zinc-300 mb-1.5">
+                <span>ความคมชัด (Resolution)</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(['1080p', '4k'] as const).map((q) => (
+                  <button
+                    key={q}
+                    onClick={() => setVideoQuality(q)}
+                    className={`py-1.5 rounded-lg text-xs font-medium border transition ${
+                      videoQuality === q
+                        ? 'bg-blue-600 border-blue-400 text-white'
+                        : 'bg-zinc-800 border-zinc-700 text-zinc-300'
+                    }`}
+                  >
+                    {q === '1080p' ? '1080p 30fps' : '4K 30fps'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div>
               <div className="flex justify-between text-zinc-300 mb-1">
                 <span>ชดเชยแสง (EV)</span>
@@ -618,6 +700,40 @@ export default function App() {
         />
       </div>
 
+      {/* Recording Timer */}
+      {isRecording && (
+        <div className="relative z-10 flex justify-center pb-2">
+          <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-red-600/90 text-white text-xs font-mono font-semibold">
+            <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+            {String(Math.floor(recordingSeconds / 60)).padStart(2, '0')}:
+            {String(recordingSeconds % 60).padStart(2, '0')}
+          </div>
+        </div>
+      )}
+
+      {/* Mode Switch: Photo / Video */}
+      <div className="relative z-10 flex justify-center pb-1">
+        <div className="flex items-center gap-1 p-1 rounded-full bg-black/50 backdrop-blur-md border border-white/10 text-xs">
+          <button
+            onClick={() => !isRecording && setCaptureMode('photo')}
+            className={`px-3 py-1 rounded-full font-medium transition ${
+              captureMode === 'photo' ? 'bg-white text-black' : 'text-zinc-300'
+            }`}
+          >
+            ภาพถ่าย
+          </button>
+          <button
+            onClick={() => !isRecording && setCaptureMode('video')}
+            className={`px-3 py-1 rounded-full font-medium flex items-center gap-1 transition ${
+              captureMode === 'video' ? 'bg-red-500 text-white' : 'text-zinc-300'
+            }`}
+          >
+            <Video className="w-3 h-3" />
+            วิดีโอ
+          </button>
+        </div>
+      </div>
+
       {/* Bottom Camera Controls */}
       <div className="relative z-10 flex items-center justify-around px-6 pb-8 pt-6 bg-gradient-to-t from-black/80 via-black/40 to-transparent">
         {/* Gallery / Queue Button */}
@@ -641,13 +757,19 @@ export default function App() {
           )}
         </button>
 
-        {/* Shutter Button */}
+        {/* Shutter / Record Button */}
         <button
-          onClick={handleCapture}
-          aria-label="ถ่ายภาพ"
+          onClick={captureMode === 'photo' ? handleCapture : handleToggleRecording}
+          aria-label={captureMode === 'photo' ? 'ถ่ายภาพ' : 'บันทึกวิดีโอ'}
           className="w-20 h-20 rounded-full border-4 border-white flex items-center justify-center active:scale-90 transition"
         >
-          <div className="w-16 h-16 rounded-full bg-white" />
+          {captureMode === 'photo' ? (
+            <div className="w-16 h-16 rounded-full bg-white" />
+          ) : isRecording ? (
+            <div className="w-8 h-8 rounded-md bg-red-500" />
+          ) : (
+            <div className="w-16 h-16 rounded-full bg-red-500" />
+          )}
         </button>
 
         {/* Switch Camera */}
@@ -712,13 +834,21 @@ export default function App() {
                     onClick={() => setSelectedPhoto(photo)}
                     className="relative rounded-xl overflow-hidden bg-zinc-900 border border-zinc-800 aspect-[3/4] cursor-pointer"
                   >
-                    {photo.thumbnailUrl && (
-                      <img
-                        src={photo.thumbnailUrl}
-                        alt={photo.fileName}
-                        className="w-full h-full object-cover"
-                      />
-                    )}
+                    {photo.thumbnailUrl &&
+                      (photo.mediaType === 'video' ? (
+                        <video
+                          src={photo.thumbnailUrl}
+                          muted
+                          playsInline
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <img
+                          src={photo.thumbnailUrl}
+                          alt={photo.fileName}
+                          className="w-full h-full object-cover"
+                        />
+                      ))}
 
                     <div className="absolute top-2 left-2 right-2 flex items-center justify-between">
                       <span
@@ -785,13 +915,22 @@ export default function App() {
             </div>
           </div>
           <div className="flex-1 flex items-center justify-center p-2 overflow-hidden">
-            {selectedPhoto.thumbnailUrl && (
-              <img
-                src={selectedPhoto.thumbnailUrl}
-                alt={selectedPhoto.fileName}
-                className="max-w-full max-h-full object-contain"
-              />
-            )}
+            {selectedPhoto.thumbnailUrl &&
+              (selectedPhoto.mediaType === 'video' ? (
+                <video
+                  src={selectedPhoto.thumbnailUrl}
+                  controls
+                  autoPlay
+                  playsInline
+                  className="max-w-full max-h-full"
+                />
+              ) : (
+                <img
+                  src={selectedPhoto.thumbnailUrl}
+                  alt={selectedPhoto.fileName}
+                  className="max-w-full max-h-full object-contain"
+                />
+              ))}
           </div>
         </div>
       )}
